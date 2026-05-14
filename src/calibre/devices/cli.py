@@ -24,6 +24,46 @@ from polyglot.io import PolyglotStringIO
 MINIMUM_COL_WIDTH = 12  # : Minimum width of columns in ls output
 
 
+def normalize_text(text):
+    """Normalize text for comparison (case-insensitive, remove special chars)."""
+    if not text:
+        return ''
+    import re
+    text = re.sub(r'[^\w]', ' ', text.lower())
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def book_on_device(book_metadata, device_books):
+    """Check if a book from the library already exists on the device."""
+    title = book_metadata.get('title', '')
+    authors = book_metadata.get('authors', [])
+    author_str = ' & '.join(authors) if authors else ''
+    identifiers = book_metadata.get('identifiers', {})
+    
+    # Check by ISBN or other identifiers first
+    for device_book in device_books:
+        dev_id = device_book.get('identifiers', {})
+        for id_type, id_val in identifiers.items():
+            if id_type in dev_id and dev_id[id_type] == id_val:
+                return True
+    
+    # Fallback to title + author matching
+    normalized_title = normalize_text(title)
+    normalized_authors = normalize_text(author_str)
+    
+    for device_book in device_books:
+        dev_title = device_book.get('title', '')
+        dev_authors = device_book.get('authors', [])
+        dev_author_str = ' & '.join(dev_authors) if dev_authors else ''
+        
+        if normalize_text(dev_title) == normalized_title:
+            if not normalized_authors or normalize_text(dev_author_str) == normalized_authors:
+                return True
+    
+    return False
+
+
 class FileFormatter:
 
     def __init__(self, file):
@@ -183,7 +223,7 @@ def main():
     cols = geometry()[0]
 
     parser = OptionParser(usage='usage: %prog [options] command args\n\ncommand '+
-            'is one of: info, books, df, ls, cp, mkdir, touch, cat, rm, eject, test_file\n\n'+
+            'is one of: info, books, df, ls, cp, mkdir, touch, cat, rm, eject, test_file, sync\n\n'+
     'For help on a particular command: %prog command', version=__appname__+' version: ' + __version__)
     parser.add_option('--log-packets', help='print out packet stream to stdout. '+
                     'The numbers in the left column are byte offsets that allow the packet size to be read off easily.',
@@ -365,6 +405,189 @@ def main():
             print(dev.upload_books([args[0]], [os.path.basename(args[0])],
                     end_session=False, metadata=[mi]))
             dev.eject()
+        elif command == 'sync':
+            parser = OptionParser(usage='usage: %prog sync [options]\n\nSync books from a calibre library to the device.\n\n' +
+                                'You must specify a calibre library path with --library-path.')
+            parser.add_option('--library-path', '-l', dest='library_path',
+                              help='Path to the calibre library to sync from (required)')
+            parser.add_option('--ids', dest='book_ids',
+                              help='Comma-separated list of book IDs to sync (syncs all if not specified)')
+            parser.add_option('--on-card', dest='on_card', default=None,
+                              help='Sync to storage card: carda or cardb (default: main memory)')
+            parser.add_option('--dry-run', dest='dry_run', action='store_true', default=False,
+                              help='Show what would be synced without actually syncing')
+            parser.add_option('-v', '--verbose', dest='verbose', action='store_true', default=False,
+                              help='Show detailed output')
+            options, args = parser.parse_args(args)
+            
+            if not options.library_path:
+                parser.print_help()
+                print('Error: --library-path is required', file=sys.stderr)
+                return 1
+            
+            if not os.path.exists(options.library_path):
+                print(f'Error: Library path does not exist: {options.library_path}', file=sys.stderr)
+                return 1
+            
+            # Import LibraryDatabase here to avoid import errors when not needed
+            from calibre.db.legacy import LibraryDatabase
+            
+            try:
+                # Open the calibre library
+                db = LibraryDatabase(options.library_path)
+            except Exception as e:
+                print(f'Error: Failed to open library: {e}', file=sys.stderr)
+                return 1
+            
+            # Get device settings for preferred formats
+            settings = dev.settings()
+            format_map = getattr(settings, 'format_map', []) or []
+            
+            # Get books from device
+            device_books_main = []
+            device_books_carda = []
+            device_books_cardb = []
+            try:
+                device_books_main = dev.books(end_session=False)
+            except Exception:
+                pass
+            try:
+                device_books_carda = dev.books(oncard='carda', end_session=False)
+            except Exception:
+                pass
+            try:
+                device_books_cardb = dev.books(oncard='cardb', end_session=False)
+            except Exception:
+                pass
+            
+            all_device_books = device_books_main + device_books_carda + device_books_cardb
+            
+            # Determine which books to sync
+            if options.book_ids:
+                book_ids = [int(x.strip()) for x in options.book_ids.split(',') if x.strip()]
+            else:
+                # Get all book IDs from library
+                with db.safe_read_lock:
+                    book_ids = list(db.search(''))
+            
+            if options.dry_run:
+                print(f'Dry run: Would check {len(book_ids)} books from library')
+                print(f'Device has {len(all_device_books)} books')
+            
+            books_to_sync = []
+            skipped = 0
+            no_format = 0
+            already_on_device = 0
+            
+            for book_id in book_ids:
+                try:
+                    with db.safe_read_lock:
+                        mi = db.get_metadata(book_id)
+                        # Check if book already on device
+                        if book_on_device(mi, all_device_books):
+                            already_on_device += 1
+                            if options.verbose:
+                                print(f'  Skip (on device): {mi.get("title", "Unknown")}')
+                            continue
+                        
+                        # Check if book has a format compatible with device
+                        available_formats = [f.lower() for f in db.formats(book_id) if f]
+                        
+                        compatible_formats = []
+                        if format_map:
+                            for fmt in format_map:
+                                if fmt.lower() in available_formats:
+                                    compatible_formats.append(fmt.lower())
+                        else:
+                            # If no format_map, assume all formats are OK
+                            compatible_formats = available_formats
+                        
+                        if not compatible_formats:
+                            no_format += 1
+                            if options.verbose:
+                                print(f'  Skip (no compatible format): {mi.get("title", "Unknown")} (formats: {",".join(available_formats)})')
+                            continue
+                        
+                        # Use the first compatible format
+                        fmt = compatible_formats[0]
+                        fmt_path = db.format_abspath(book_id, fmt)
+                        if not fmt_path or not os.path.exists(fmt_path):
+                            no_format += 1
+                            if options.verbose:
+                                print(f'  Skip (format file missing): {mi.get("title", "Unknown")}')
+                            continue
+                        
+                        books_to_sync.append((book_id, mi, fmt_path, fmt))
+                except Exception as e:
+                    if options.verbose:
+                        print(f'  Warning: Could not process book ID {book_id}: {e}', file=sys.stderr)
+                    continue
+            
+            if options.dry_run:
+                print(f'\nWould sync {len(books_to_sync)} books to device')
+                print(f'  Already on device: {already_on_device}')
+                print(f'  No compatible format: {no_format}')
+                return 0
+            
+            # Sync books to device
+            uploaded = 0
+            failed = 0
+            
+            for book_id, mi, fmt_path, fmt in books_to_sync:
+                try:
+                    # Generate filename for device
+                    title = mi.get('title', 'Unknown')
+                    authors = mi.get('authors', [])
+                    if isinstance(authors, str):
+                        authors = [authors]
+                    author_str = ' - '.join(authors) if authors else 'Unknown'
+                    # Sanitize filename
+                    safe_title = ''.join(c if c.isalnum() or c in ' _-()[]{}.,' else '_' for c in title)
+                    safe_author = ''.join(c if c.isalnum() or c in ' _-()[]{}.,' else '_' for c in author_str)
+                    device_name = f'{safe_title} - {safe_author}.{fmt}'
+                    # Truncate to reasonable length
+                    if len(device_name) > 100:
+                        device_name = device_name[:97] + '...' + fmt
+                    
+                    if options.verbose:
+                        print(f'  Uploading: {title}...')
+                    
+                    # Convert mi dict to Metadata object if needed
+                    # upload_books expects Metadata objects
+                    result = dev.upload_books([fmt_path], [device_name],
+                                              on_card=options.on_card,
+                                              end_session=False,
+                                              metadata=[mi])
+                    if result:
+                        uploaded += 1
+                        if options.verbose:
+                            print(f'    -> Uploaded successfully')
+                    else:
+                        failed += 1
+                        if options.verbose:
+                            print(f'    -> Upload failed')
+                except Exception as e:
+                    failed += 1
+                    if options.verbose:
+                        print(f'    -> Error: {e}')
+            
+            # Sync booklists (metadata) at the end
+            try:
+                dev.sync_booklists((device_books_main, device_books_carda, device_books_cardb),
+                                   end_session=True)
+            except Exception as e:
+                if options.verbose:
+                    print(f'Warning: Failed to sync booklists: {e}', file=sys.stderr)
+            
+            print(f'\nSync complete:')
+            print(f'  Uploaded: {uploaded}')
+            print(f'  Failed: {failed}')
+            print(f'  Already on device: {already_on_device}')
+            print(f'  No compatible format: {no_format}')
+            
+            if failed > 0:
+                return 1
+            return 0
         else:
             parser.print_help()
             if getattr(dev, 'handle', False):
